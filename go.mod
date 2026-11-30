@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/emersion/go-imap/v2 v2.0.0-beta.8
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
-	github.com/emersion/go-smtp v0.25.0
+	github.com/emersion/go-smtp v0.25.1
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/klarlabs-studio/auth-go v0.9.0
 	go.klarlabs.de/bolt v1.7.0
