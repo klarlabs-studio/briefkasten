@@ -24,6 +24,8 @@ type memSMTP struct {
 	to       []string
 	data     string
 	failNext bool
+	// rejectNextData simulates a temporary failure after reading the body.
+	rejectNextData bool
 	// rcptErr, when set, is the reply to every RCPT TO.
 	rcptErr *smtp.SMTPError
 	// attempts counts MAIL FROM commands, i.e. delivery attempts that
@@ -67,6 +69,10 @@ func (m *memSMTPSession) Data(r io.Reader) error {
 	}
 	m.s.mu.Lock()
 	defer m.s.mu.Unlock()
+	if m.s.rejectNextData {
+		m.s.rejectNextData = false
+		return &smtp.SMTPError{Code: 451, Message: "queue temporarily unavailable"}
+	}
 	m.s.data = string(raw)
 	m.s.delivered++
 	return nil
@@ -87,24 +93,23 @@ func startSMTPServer(t *testing.T, backend *memSMTP) string {
 	return ln.Addr().String()
 }
 
-// hangUpAfterDataServer speaks just enough SMTP to accept one message and
-// then drops the connection instead of answering QUIT. go-smtp's server
-// always completes QUIT, so reproducing a connection lost during teardown
-// needs a scripted one.
+// hangUpAfterDataServer queues the message and drops the connection,
+// optionally acknowledging the queue first.
 type hangUpAfterDataServer struct {
 	addr      string
+	ack       bool
 	mu        sync.Mutex
 	delivered int
 }
 
-func startHangUpAfterDataServer(t *testing.T) *hangUpAfterDataServer {
+func startHangUpAfterDataServer(t *testing.T, ack bool) *hangUpAfterDataServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	s := &hangUpAfterDataServer{addr: ln.Addr().String()}
+	s := &hangUpAfterDataServer{addr: ln.Addr().String(), ack: ack}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -147,8 +152,9 @@ func (s *hangUpAfterDataServer) serve(conn net.Conn) {
 		s.mu.Lock()
 		s.delivered++
 		s.mu.Unlock()
-		reply("250 2.0.0 Ok: queued")
-		// Accepted — now vanish, so the client's QUIT fails.
+		if s.ack {
+			reply("250 2.0.0 Ok: queued")
+		}
 		return
 	}
 }
@@ -159,7 +165,7 @@ func TestSMTPSenderDelivers(t *testing.T) {
 
 	sender, err := NewSender(Config{
 		Addr:     addr,
-		From:     "nexa@local.example",
+		From:     "Nexa <nexa@local.example>",
 		Insecure: true,
 	})
 	if err != nil {
@@ -184,7 +190,7 @@ func TestSMTPSenderDelivers(t *testing.T) {
 	if len(backend.to) != 1 || backend.to[0] != "steuerberater@kanzlei.example" {
 		t.Errorf("to = %v", backend.to)
 	}
-	for _, want := range []string{"Subject: ", "Anbei die Belege."} {
+	for _, want := range []string{"From: Nexa <nexa@local.example>", "Subject: ", "Anbei die Belege."} {
 		if !strings.Contains(backend.data, want) {
 			t.Errorf("data missing %q:\n%s", want, backend.data)
 		}
@@ -247,7 +253,7 @@ func TestSMTPSenderDoesNotRetryPermanentRejection(t *testing.T) {
 }
 
 func TestSMTPSenderQuitFailureDoesNotResend(t *testing.T) {
-	srv := startHangUpAfterDataServer(t)
+	srv := startHangUpAfterDataServer(t, true)
 
 	sender, err := NewSender(Config{Addr: srv.addr, From: "nexa@local.example", Insecure: true})
 	if err != nil {
@@ -267,6 +273,45 @@ func TestSMTPSenderQuitFailureDoesNotResend(t *testing.T) {
 	defer srv.mu.Unlock()
 	if srv.delivered != 1 {
 		t.Errorf("delivered = %d, want 1 (QUIT failure must not resend)", srv.delivered)
+	}
+}
+
+func TestSMTPSenderDoesNotRetryLostFinalReply(t *testing.T) {
+	srv := startHangUpAfterDataServer(t, false)
+	sender, err := NewSender(Config{Addr: srv.addr, From: "sender@example.com", Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sender.Send(t.Context(), domain.OutboundMessage{
+		ID: "lost-reply", To: []string{"recipient@example.com"}, Subject: "Test", Body: "Body",
+	})
+	if err == nil || !strings.Contains(err.Error(), "delivery outcome uncertain") {
+		t.Errorf("Send error = %v, want uncertain delivery outcome", err)
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.delivered != 1 {
+		t.Errorf("server queued %d messages, want 1", srv.delivered)
+	}
+}
+
+func TestSMTPSenderRetriesExplicitTemporaryDataRejection(t *testing.T) {
+	backend := &memSMTP{rejectNextData: true}
+	sender, err := NewSender(Config{
+		Addr: startSMTPServer(t, backend), From: "sender@example.com", Insecure: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Send(t.Context(), domain.OutboundMessage{
+		ID: "data-rejection", To: []string{"recipient@example.com"}, Subject: "Test", Body: "Body",
+	}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if backend.attempts != 2 || backend.delivered != 1 {
+		t.Errorf("SMTP attempted %d and delivered %d, want 2 attempts and 1 delivery", backend.attempts, backend.delivered)
 	}
 }
 
