@@ -1,6 +1,6 @@
 module go.klarlabs.de/briefkasten
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/emersion/go-imap/v2 v2.0.0-beta.8
