@@ -38,7 +38,7 @@ func registerResources(srv *mcp.Server, svc *application.Service, ob *applicatio
 				"tools":   []string{"email.send", "email.reply", "email.forward", "email.send_status", "email.retry"},
 			}
 			if ob == nil {
-				payload["setup"] = "Add this to briefkasten.yaml, replacing the sender and SMTP credentials with values authorized by your provider:\n\noutbox:\n  dir: ./outbox\n  from: you@example.com\n  smtp:\n    addr: smtp.example.com:587\n    username: you@example.com\n    password: <SMTP password>\n\nSTARTTLS is the default; set implicit_tls: true for providers requiring implicit TLS (commonly port 465). OAuth2 can be used instead of a password. Restart briefkasten to enable outbound tools. See the Sending section in the README for details."
+				payload["setup"] = "Add the following to the config file used by your MCP server (--config, BRIEFKASTEN_CONFIG, or briefkasten.yaml in its working directory). Use a sender address verified by your SMTP provider:\n\noutbox:\n  dir: ./outbox\n  from: you@example.com\n  smtp:\n    addr: smtp.example.com:587\n    username: you@example.com\n\nSet BRIEFKASTEN_SMTP_PASSWORD in the server's environment or configure SMTP OAuth2. STARTTLS is the default. Use implicit_tls: true if your provider requires implicit TLS (commonly port 465). Restart the server, read email://outbound again to verify enabled and from, then use an approved test send and email.send_status to verify delivery. See the Sending section in the README."
 			} else {
 				payload["status"] = "Outbound tools are enabled. Sending requires explicit human confirmation; delivery is asynchronous and can be tracked with email.send_status."
 				if from := ob.From(); from != "" {

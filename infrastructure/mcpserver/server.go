@@ -38,9 +38,9 @@ email.reply, pass it on with email.forward (all asynchronous: poll
 email.send_status). Curate with email.archive / email.delete — soft
 moves; nothing is ever expunged.
 
-email.reply and email.forward take the id of the message being answered,
-never a recipient list — you do not assemble one. The server reads the
-original and derives the recipients: a reply goes to its Reply-To, or to
+email.reply takes the original message id and derives the recipients.
+email.forward takes the original message id and a caller-supplied recipient list.
+A reply goes to the original's Reply-To, or to
 its From when it named none, and threads onto it via
 In-Reply-To/References. all=true additionally copies the original's To
 and Cc into Cc. It never copies Bcc — if you can see one you were not

@@ -510,14 +510,22 @@ so clients can negotiate before presenting credentials.
 
 ### Sending
 
+Add an outbox to the configuration for your existing IMAP account. This example
+uses the same provider account for IMAP and SMTP. Supply IMAP and SMTP secrets
+through `BRIEFKASTEN_IMAP_PASSWORD` and `BRIEFKASTEN_SMTP_PASSWORD` in the
+server's environment, or configure [OAuth2](#oauth2-gmail-outlook).
+
 ```yaml
+backend: imap
+imap:
+  addr: imap.example.org:993
+  username: alice@example.org
 outbox:
   dir: ./outbox             # lifecycle state lives here; enables email.send/reply/forward
-  from: nexa@local.example
+  from: alice@example.org
   smtp:                     # authenticated SMTP; STARTTLS is the default
     addr: smtp.example.org:587
-    username: alice
-    password: "..."
+    username: alice@example.org
     # implicit_tls: true    # use for implicit TLS, commonly port 465
 ```
 
@@ -531,7 +539,8 @@ mail account. For local testing without SMTP, replace the `smtp` block with
 Outbound tools are registered only when `outbox.dir` and `outbox.from` are
 configured. The always-available `email://outbound` resource reports whether
 they are enabled and gives setup guidance when they are not. Restart the
-server after changing the static configuration.
+server after adding its first outbox. The running server uses one outbound
+identity, including when you reply to mail from a named incoming account.
 
 Each message is a statechart: `queued → sending → sent | failed`, with
 `failed → queued` on retry — modeled with
@@ -541,7 +550,10 @@ recovery repairs an unclean shutdown: a message stranded mid-send moves to
 `failed` (the wire outcome is unknowable — `email.retry` re-queues it
 deliberately rather than risking a silent duplicate send). The worker
 delivers asynchronously; `email.send`, `email.reply` and `email.forward`
-all return immediately with the outbox id. `from` is also the address
+all return immediately with the outbox id. If the connection drops before SMTP
+acknowledges the end of DATA, the worker records an uncertain delivery failure.
+Check with the provider or recipient before using `email.retry` for that message.
+`from` is also the address
 excluded from every derived reply recipient set — the transport reports
 it, so the reply rules and the `From:` header can never disagree. SMTP delivery is fortify-wrapped (timeout, exponential-backoff retry).
 Env overrides: `BRIEFKASTEN_OUTBOX_DIR` / `_FROM` / `_DELIVER_DIR`,
@@ -702,11 +714,18 @@ call `config.set` with the new value:
 ```
 
 The new value takes effect immediately and is persisted when the server started
-from a config file. Set it to `0` to restore the default of 100. Verify the
-effective value with `config.get` or `email://capabilities`; bulk tool limits
-and the inbox UI use that active value. If `runtime_config` is disabled, set
-`bulk_limit` in the config file or `BRIEFKASTEN_BULK_LIMIT` before starting the
-server.
+from a config file. Set it to `0` to restore the default of 100. Read
+`email://capabilities` to verify the effective `bulk_limit` used by the inbox
+UI and referenced in the bulk tool descriptions.
+
+For an MCP server with runtime configuration disabled, set `bulk_limit` in
+the file selected by `briefkasten serve --config`, then `BRIEFKASTEN_CONFIG`,
+then `briefkasten.yaml` in the server process's working directory, in that
+order. Alternatively, set `BRIEFKASTEN_BULK_LIMIT` in the environment that
+launches the server. That environment variable overrides the file on startup,
+including any value previously saved by `config.set`. Restart the HTTP or
+gRPC process, or restart the stdio server from your MCP host, to apply a
+startup change.
 
 **Guards.** `config.set` requires human confirmation (elicitation, or
 `confirm=true`). Credentials never follow an `addr` change: supply them for the

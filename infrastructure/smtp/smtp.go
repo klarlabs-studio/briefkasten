@@ -2,12 +2,14 @@
 package smtp
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/mail"
+	"strings"
 	"time"
+	"unicode"
 
 	"go.klarlabs.de/briefkasten/domain"
 	"go.klarlabs.de/briefkasten/infrastructure/auth"
@@ -39,10 +41,8 @@ type Config struct {
 	OAuth2 *auth.OAuth2Settings
 }
 
-// errPermanent marks a failure that recurs identically on every attempt:
-// a 5xx SMTP reply, or a message that cannot be rendered at all. Retrying
-// those burns the outbox's attempts for nothing and makes repeated
-// rejections look like abuse to the receiving server.
+// errPermanent stops automatic retries after a definitive rejection,
+// a local validation failure, or an uncertain delivery outcome.
 var errPermanent = errors.New("permanent failure")
 
 // permanent tags err as non-retryable.
@@ -66,9 +66,10 @@ func classify(err error) error {
 // failed state, while permanent rejections and faults raised after the
 // server took the message never cause a second delivery.
 type Sender struct {
-	cfg Config
-	rt  retry.Retry[any]
-	to  timeout.Timeout[any]
+	cfg          Config
+	envelopeFrom string
+	rt           retry.Retry[any]
+	to           timeout.Timeout[any]
 }
 
 // NewSender validates the config and builds the sender.
@@ -82,8 +83,13 @@ func NewSender(cfg Config) (*Sender, error) {
 	if err := domain.ValidateAddress(cfg.From); err != nil {
 		return nil, fmt.Errorf("smtp: %w", err)
 	}
+	from, err := mail.ParseAddress(cfg.From)
+	if err != nil {
+		return nil, fmt.Errorf("smtp: %w", err)
+	}
 	return &Sender{
-		cfg: cfg,
+		cfg:          cfg,
+		envelopeFrom: envelopeAddress(from.Address),
 		rt: retry.New[any](retry.Config{
 			MaxAttempts:        3,
 			InitialDelay:       200 * time.Millisecond,
@@ -96,18 +102,23 @@ func NewSender(cfg Config) (*Sender, error) {
 
 // Send delivers the message, retrying transient failures.
 func (s *Sender) Send(ctx context.Context, msg domain.OutboundMessage) error {
-	var accepted bool
+	if err := msg.Validate(); err != nil {
+		return err
+	}
 	_, err := s.rt.Execute(ctx, func(ctx context.Context) (any, error) {
+		var accepted bool
+		var deliveryErr error
 		_, err := s.to.Execute(ctx, 30*time.Second, func(ctx context.Context) (any, error) {
-			var derr error
-			accepted, derr = s.deliver(ctx, msg)
-			return nil, derr
+			accepted, deliveryErr = s.deliver(ctx, msg)
+			return nil, deliveryErr
 		})
-		if err != nil && accepted {
-			// The operation deadline is checked after deliver returns, so it
-			// can fire on a message the server already holds. Reporting it
-			// would retry mail that is on its way and deliver it twice.
+		// The timeout wrapper can replace the result after deliver returns.
+		// Preserve acceptance and non-retryable failures across that boundary.
+		if accepted {
 			return nil, nil
+		}
+		if errors.Is(deliveryErr, errPermanent) {
+			return nil, deliveryErr
 		}
 		return nil, err
 	})
@@ -147,15 +158,8 @@ func (s *Sender) deliver(ctx context.Context, msg domain.OutboundMessage) (bool,
 		}
 	}
 
-	// SendMail returns only after the reply to end-of-DATA, so any error it
-	// yields — including one raised mid-body — happened while the message was
-	// still ours to resend.
-	//
-	// The recipient list is the envelope's, not the header's: Cc and Bcc
-	// recipients only ever receive the message because their addresses
-	// are given here, and a Bcc appears nowhere else at all.
-	if err := c.SendMail(s.cfg.From, msg.Recipients(), bytes.NewReader(raw)); err != nil {
-		return false, fmt.Errorf("smtp send: %w", classify(err))
+	if err := s.submit(ctx, c, msg.Recipients(), raw); err != nil {
+		return false, err
 	}
 
 	// Past here the server has taken responsibility for the message. QUIT is
@@ -163,6 +167,51 @@ func (s *Sender) deliver(ctx context.Context, msg domain.OutboundMessage) (bool,
 	// nothing about the delivery, and reporting it would send the mail again.
 	_ = c.Quit()
 	return true, nil
+}
+
+func (s *Sender) submit(ctx context.Context, c *smtp.Client, recipients []string, raw []byte) error {
+	// Match SendMail's SMTPUTF8 negotiation for non-ASCII envelope addresses.
+	nonASCII := func(r rune) bool { return r > unicode.MaxASCII }
+	opts := &smtp.MailOptions{UTF8: strings.ContainsFunc(s.envelopeFrom, nonASCII)}
+	for _, address := range recipients {
+		opts.UTF8 = opts.UTF8 || strings.ContainsFunc(address, nonASCII)
+	}
+	if err := c.Mail(s.envelopeFrom, opts); err != nil {
+		return fmt.Errorf("smtp MAIL FROM: %w", classify(err))
+	}
+	for _, address := range recipients {
+		if err := c.Rcpt(envelopeAddress(address), nil); err != nil {
+			return fmt.Errorf("smtp RCPT TO: %w", classify(err))
+		}
+	}
+	data, err := c.Data()
+	if err != nil {
+		return fmt.Errorf("smtp DATA: %w", classify(err))
+	}
+	if _, err := data.Write(raw); err != nil {
+		return fmt.Errorf("smtp write body: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		c.SubmissionTimeout = time.Until(deadline)
+	}
+	if err := data.Close(); err != nil {
+		var reply *smtp.SMTPError
+		if errors.As(err, &reply) && reply.Code >= 400 && reply.Code < 600 {
+			return fmt.Errorf("smtp end of DATA: %w", classify(err))
+		}
+		// The peer may have queued the message before its final reply was lost.
+		return permanent(fmt.Errorf("smtp delivery outcome uncertain after end of DATA: %w", err))
+	}
+	return nil
+}
+
+// envelopeAddress restores quotes around local parts that require them.
+// go-smtp supplies the angle brackets when writing MAIL FROM and RCPT TO.
+func envelopeAddress(address string) string {
+	return strings.TrimSuffix(strings.TrimPrefix((&mail.Address{Address: address}).String(), "<"), ">")
 }
 
 func (s *Sender) dial() (*smtp.Client, error) {
